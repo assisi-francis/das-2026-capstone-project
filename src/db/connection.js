@@ -25,9 +25,20 @@ export function openDatabase(path = MEMORY) {
     db.exec('PRAGMA busy_timeout = 5000;');
   }
   db.exec(SCHEMA);
-  // A database made before Build 9 has no password_hash column. CREATE TABLE IF
-  // NOT EXISTS does not change an existing table, so add the column here.
+  // Migrate databases created before Builds 7/8/9 without dropping existing data.
   const userColumns = db.prepare('PRAGMA table_info(users)').all().map((column) => column.name);
   if (!userColumns.includes('password_hash')) db.exec('ALTER TABLE users ADD COLUMN password_hash TEXT');
+
+  const bookingColumns = db.prepare('PRAGMA table_info(bookings)').all().map((column) => column.name);
+  const missingBookingColumns = [
+    ['refund_id', 'TEXT'],
+    ['refund_cents', 'INTEGER'],
+    ['hold_until', 'TEXT'],
+    ['refunded_at', 'TEXT'],
+    ['checked_in_at', 'TEXT'],
+  ];
+  for (const [name, definition] of missingBookingColumns) {
+    if (!bookingColumns.includes(name)) db.exec(`ALTER TABLE bookings ADD COLUMN ${name} ${definition}`);
+  }
   return db;
 }

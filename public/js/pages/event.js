@@ -1,5 +1,8 @@
 import * as api from '../api.js';
-import { el, clear, formatMoney, formatDate, formatCountdown } from '../ui.js';
+import { loadSession } from '../session.js';
+import { el, clear, formatMoney, formatDate, formatCountdown, renderHeader } from '../ui.js';
+
+renderHeader();
 
 const page = document.querySelector('#page');
 const eventId = new URLSearchParams(location.search).get('id');
@@ -28,9 +31,9 @@ async function showEvent(notice) {
   clear(page);
   page.append(
     el('h1', { text: event.title }),
-    el('p', { class: 'meta', text: `${event.city} · ${event.venue}` }),
+    el('p', { class: 'meta', text: event.venue ? `${event.city} · ${event.venue}` : event.city }),
     el('p', { class: 'meta', text: formatDate(event.startsAt) }),
-    el('p', { role: 'alert', class: 'error', id: 'notice', text: notice ?? '' }),
+    notice ? el('p', { role: 'alert', class: 'error', id: 'notice', text: notice }) : null,
     el('h2', { text: 'Tickets' }),
     el('ul', { class: 'tier-list' }, event.tiers.map((tier) => tierRow(event, tier))),
     el('section', { id: 'checkout', 'aria-live': 'polite' }),
@@ -42,9 +45,24 @@ function tierRow(event, tier) {
   const max = Math.min(10, tier.seatsLeft);
   const inputId = `qty-${tier.id}`;
   const message = el('p', { role: 'alert', class: 'error', text: '' });
+  const okMessage = el('p', { role: 'status', class: 'success', text: '' });
 
-  const input = el('input', { id: inputId, name: 'quantity', type: 'number', min: 1, max, value: 1, disabled: soldOut });
-  const button = el('button', { type: 'submit', class: 'primary', disabled: soldOut, text: soldOut ? 'Sold out' : 'Book' });
+  const session = loadSession();
+  const input = el('input', {
+    id: inputId,
+    name: 'quantity',
+    type: 'number',
+    min: 1,
+    max: soldOut ? 10 : max,
+    value: 1,
+    disabled: soldOut,
+  });
+  const button = el('button', {
+    type: 'submit',
+    class: 'primary',
+    disabled: soldOut,
+    text: soldOut ? 'Sold out' : 'Book',
+  });
 
   const form = el('form', { class: 'tier-form' }, [
     el('label', { for: inputId, text: 'Quantity' }),
@@ -54,20 +72,23 @@ function tierRow(event, tier) {
 
   form.addEventListener('submit', async (submitEvent) => {
     submitEvent.preventDefault();
+    if (!session) {
+      location.href = `/login?next=${encodeURIComponent(location.pathname + location.search)}`;
+      return;
+    }
     const quantity = Number(input.value);
-    // Never trust the picker's max: people can type past it.
     if (!Number.isInteger(quantity) || quantity < 1 || quantity > max) {
       message.textContent = `Choose between 1 and ${max} tickets.`;
       return;
     }
     message.textContent = '';
+    okMessage.textContent = '';
     button.disabled = true;
     try {
       const booking = await api.createBooking({ tierId: tier.id, quantity });
       showCheckout(event, tier, booking);
     } catch (error) {
       if (error.code === 'SOLD_OUT') {
-        // The page was out of date. Reload so it shows the real numbers.
         showEvent(`${error.message}. The page has been refreshed.`);
       } else {
         message.textContent = error.message;
@@ -76,15 +97,43 @@ function tierRow(event, tier) {
     }
   });
 
+  let waitlistSection = null;
+  if (soldOut) {
+    const wlBtn = el('button', {
+      type: 'button',
+      class: 'secondary',
+      text: 'Join waitlist',
+      onclick: async () => {
+        if (!session) {
+          location.href = `/login?next=${encodeURIComponent(location.pathname + location.search)}`;
+          return;
+        }
+        message.textContent = '';
+        okMessage.textContent = '';
+        wlBtn.disabled = true;
+        try {
+          await api.joinWaitlist({ tierId: tier.id, quantity: 1 });
+          okMessage.textContent = 'You are on the waitlist! Check My tickets for offers.';
+        } catch (error) {
+          message.textContent = error.message;
+          wlBtn.disabled = false;
+        }
+      },
+    });
+    waitlistSection = el('div', { class: 'waitlist-action' }, [wlBtn]);
+  }
+
   return el('li', { class: 'tier' }, [
     el('div', { class: 'tier-info' }, [
       el('h3', { text: tier.name }),
-      el('p', { class: 'price', text: formatMoney(tier.priceCents) }),
+      el('p', { class: 'price', text: tier.priceCents === 0 ? 'Free' : formatMoney(tier.priceCents) }),
       soldOut
         ? el('p', { class: 'badge badge-soldout', text: 'Sold out' })
         : el('p', { class: 'meta', text: `${tier.seatsLeft} seats left` }),
     ]),
     form,
+    waitlistSection,
+    okMessage,
     message,
   ]);
 }
@@ -107,8 +156,7 @@ function showCheckout(event, tier, booking) {
     payButton,
   ]);
 
-  // Count down to a fixed time, so a sleeping tab still shows the right number.
-  const holdUntil = new Date(booking.holdUntil).getTime();
+  const holdUntil = new Date(booking.holdUntil ?? Date.now() + 10 * 60 * 1000).getTime();
   let expired = false;
   function tick() {
     const seconds = Math.ceil((holdUntil - Date.now()) / 1000);
@@ -137,8 +185,12 @@ function showCheckout(event, tier, booking) {
       showConfirmation(event, tier, paid);
     } catch (error) {
       errorBox.textContent =
-        error.code === 'PAYMENT_DECLINED' ? 'Your card was declined. You can try again.' : `Payment failed: ${error.message}`;
-      payButton.disabled = false; // the booking stays pending, so the user can retry
+        error.code === 'PAYMENT_DECLINED'
+          ? 'Your card was declined. You can try again.'
+          : error.code === 'BOOKING_EXPIRED'
+            ? 'Your booking expired before payment. Please start again.'
+            : `Payment failed: ${error.message}`;
+      if (error.code !== 'BOOKING_EXPIRED') payButton.disabled = false;
     }
   });
 
@@ -161,7 +213,11 @@ function showConfirmation(event, tier, booking) {
     el('p', { text: `${booking.quantity} × ${tier.name} for ${event.title}` }),
     el('p', { class: 'price', text: `Paid ${formatMoney(booking.amountCents)}` }),
     el('p', { text: `Reference: ${booking.reference}` }),
-    el('p', {}, [el('a', { href: '/', text: 'Back to all events' })]),
+    el('p', {}, [
+      el('a', { href: '/tickets', text: 'View my tickets and QR code' }),
+      ' · ',
+      el('a', { href: '/', text: 'Back to all events' }),
+    ]),
   );
 }
 

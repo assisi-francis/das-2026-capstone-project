@@ -1,5 +1,7 @@
 // Small helpers for building the page. All data goes in as text, never as HTML.
 
+import { clearSession, loadSession, SESSION_EXPIRED } from './session.js';
+
 // el('button', { class: 'primary', text: 'Book', onclick: fn }, [child, 'text'])
 export function el(tag, props = {}, children = []) {
   const node = document.createElement(tag);
@@ -40,3 +42,42 @@ export function formatCountdown(totalSeconds) {
   const seconds = String(safe % 60).padStart(2, '0');
   return `${minutes}:${seconds}`;
 }
+
+export function renderHeader(header = document.querySelector('.site-header')) {
+  if (!header) return;
+  const session = loadSession();
+  const user = session?.user;
+
+  clear(header);
+  header.append(el('a', { class: 'brand', href: '/', text: 'Event Ticketing' }));
+
+  const nav = el('nav', { class: 'site-nav', 'aria-label': 'Main navigation' }, [
+    el('a', { href: '/', text: 'Events' }),
+    user?.role === 'attendee' && el('a', { href: '/tickets', text: 'My tickets' }),
+    user?.role === 'organizer' && el('a', { href: '/organizer', text: 'Organizer' }),
+    user?.role === 'staff' && el('a', { href: '/checkin', text: 'Check-in' }),
+    el('a', { href: '/docs', text: 'API docs' }),
+    user
+      ? el('span', { class: 'nav-user' }, [
+          el('span', { class: 'nav-name', text: `${user.name} (${user.role})` }),
+          el('button', {
+            type: 'button',
+            class: 'nav-logout',
+            text: 'Log out',
+            onclick: () => {
+              clearSession();
+              location.href = '/';
+            },
+          }),
+        ])
+      : el('a', { href: '/login', text: 'Log in' }),
+  ]);
+
+  header.append(nav);
+}
+
+window.addEventListener(SESSION_EXPIRED, () => {
+  if (!location.pathname.startsWith('/login')) {
+    location.href = `/login?next=${encodeURIComponent(location.pathname + location.search)}`;
+  }
+});
