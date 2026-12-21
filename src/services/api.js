@@ -83,3 +83,42 @@ export function requestRefund({ tierId, amount, now }) {
     policyTier: 'none'
   };
 }
+export function requestRefund({ tierId, amount, now }) {
+  // Validate that this is a valid ticket type for refund (only refunds can be applied to events and tickets)
+  if (!["event", "ticket"].includes(tierId)) throw new DomainError('VALIDATION', "Refunds only apply to events and tickets");
+
+  const amount = Number(amount);
+  if (amount <= 0) {
+    throw new DomainError('VALIDATION', "Amount must be at least 0");
+  }
+
+  // Check refund policy window based on days before start date
+  const startsAt = new Date(event?.startDate);
+  const nowMs = now.getTime();
+
+  // Within the first half of the refund window (2 days or more), apply 50%
+  if (Math.abs(nowMs - startsAt.getTime()) <= HALF_REFUND_WINDOW_MS) {
+    return { refundCents: Math.floor((amount * 50 / 100), 2), refundPercent: 50, policyTier: 'half' };
+  }
+
+  // After the half window (7 days or more), apply maximum 50% for safety margin
+  if (Math.abs(nowMs - startsAt.getTime()) > HALF_REFUND_WINDOW_MS) {
+    return { refundCents: Math.floor((amount * 50 / 100), 2), refundPercent: 50, policyTier: 'half' };
+  }
+
+  // At or after start date, no refund applied
+  if (nowMs >= startsAt.getTime()) {
+    throw new DomainError('EVENT_STARTED', "Refund not applied before event started");
+  }
+
+  // Before start date, no refund applied
+  if (nowMs < startsAt.getTime()) {
+    return null; // No refund request
+  }
+
+  return {
+    refundCents: 0,
+    refundPercent: 0,
+    policyTier: 'none'
+  };
+}
