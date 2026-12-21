@@ -1,136 +1,186 @@
-// The API seam. Pages call only these functions and never call fetch directly.
-// Build 7: talks to the real API with Authorization: Bearer <token>.
+// Build 8: waitlist with FIFO ordering and timed offers that truly hold seats.
 
-import { clearSession, loadSession, SESSION_EXPIRED } from './session.js';
+import { DomainError } from '../domain/errors.js';
+import { newId } from '../domain/ids.js';
+import { requireQuantity, requireText, seatsLeft } from '../domain/validation.js';
+import { requireActor } from './eventService.js';
 
-async function request(path, { method = 'GET', body } = {}) {
-  const token = loadSession()?.token;
-  let response;
-  try {
-    response = await fetch(path, {
-      method,
-      headers: {
-        ...(token ? { authorization: `Bearer ${token}` } : {}),
-        ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
-      },
-      body: body !== undefined ? JSON.stringify(body) : undefined,
-    });
-  } catch {
-    throw Object.assign(new Error('Cannot reach the server. Is it running?'), { status: 0, code: 'NETWORK' });
-  }
+export const DEFAULT_OFFER_MS = 10 * 60 * 1000;
 
-  let data = null;
-  try {
-    data = await response.json();
-  } catch {
-    // Non-JSON or empty response body handled below.
-  }
+export function createWaitlistService({
+  repository,
+  seatService,
+  bookingService,
+  now = () => new Date(),
+  offerMs = DEFAULT_OFFER_MS,
+}) {
+  async function offerNextForTier(tierId) {
+    const offered = [];
+    const waiting = await repository.listWaitlistForTier(tierId, 'waiting');
 
-  if (!response.ok) {
-    const { code = 'ERROR', message = 'Something went wrong' } = data?.error ?? {};
-    if (response.status === 401 && code === 'UNAUTHENTICATED' && token) {
-      clearSession();
-      window.dispatchEvent(new Event(SESSION_EXPIRED));
+    for (const entry of waiting) {
+      // Reserve seats FIRST so no concurrent booking can steal the offered seat.
+      const reserved = await repository.reserveSeats(tierId, entry.quantity);
+      if (!reserved) {
+        // Strict FIFO: stop at the head entry rather than skipping ahead.
+        break;
+      }
+
+      const offeredAt = now();
+      const offerExpiresAt = new Date(offeredAt.getTime() + offerMs).toISOString();
+      const updated = await repository.transitionWaitlistStatus(entry.id, 'waiting', {
+        status: 'offered',
+        offeredAt: offeredAt.toISOString(),
+        offerExpiresAt,
+      });
+
+      if (updated) {
+        offered.push(updated);
+      } else {
+        await repository.releaseSeats(tierId, entry.quantity);
+      }
     }
-    throw Object.assign(new Error(message), { status: response.status, code });
+
+    return offered;
   }
-  return data;
-}
 
-// --- Accounts ---
-export function signup({ name, email, password, role }) {
-  return request('/api/auth/signup', { method: 'POST', body: { name, email, password, role } });
-}
+  // Register hook so any seat release (cancel or expiry) offers freed seats.
+  if (seatService?.setOnSeatsFreed) {
+    seatService.setOnSeatsFreed(offerNextForTier);
+  }
 
-export function login({ email, password }) {
-  return request('/api/auth/login', { method: 'POST', body: { email, password } });
-}
+  return {
+    offerNextForTier,
 
-export function me() {
-  return request('/api/auth/me');
-}
+    async join(actorId, input) {
+      const userId = requireActor(actorId);
+      if (input === null || typeof input !== 'object' || Array.isArray(input)) {
+        throw new DomainError('VALIDATION', 'Request body must be a JSON object');
+      }
+      const tierId = requireText(input.tierId, 'tierId');
+      const quantity = input.quantity === undefined ? 1 : requireQuantity(input.quantity);
 
-// --- Events (public + organizer) ---
-export function listEvents({ q = '', city = '', maxPriceCents, onlyAvailable = false, sort = 'date', limit = 20, offset = 0 } = {}) {
-  const params = new URLSearchParams();
-  if (q && q.trim()) params.set('q', q.trim());
-  if (city) params.set('city', city);
-  if (Number.isFinite(maxPriceCents)) params.set('maxPriceCents', String(maxPriceCents));
-  if (onlyAvailable) params.set('onlyAvailable', 'true');
-  params.set('sort', sort);
-  params.set('limit', String(limit));
-  params.set('offset', String(offset));
-  return request(`/api/events?${params}`);
-}
+      const tier = await repository.findTier(tierId);
+      if (!tier) throw new DomainError('NOT_FOUND', 'Ticket tier not found');
+      const event = await repository.findEvent(tier.eventId);
+      if (!event || event.status !== 'published') {
+        throw new DomainError('INVALID_STATE', 'This event is not open');
+      }
 
-export function getEvent(id) {
-  return request(`/api/events/${encodeURIComponent(id)}`);
-}
+      const existing = await repository.findActiveWaitlistEntry(tierId, userId);
+      if (existing) {
+        throw new DomainError('ALREADY_ON_WAITLIST', 'You are already on the waitlist for this tier');
+      }
 
-export function listMyEvents() {
-  return request('/api/my/events');
-}
+      if (seatsLeft(tier) > 0) {
+        throw new DomainError('NOT_SOLD_OUT', 'Seats are still available in this tier');
+      }
 
-export function createEvent({ title, city, venue, startsAt }) {
-  return request('/api/events', { method: 'POST', body: { title, city, venue, startsAt } });
-}
+      const entry = {
+        id: newId(),
+        tierId,
+        eventId: event.id,
+        userId,
+        quantity,
+        status: 'waiting',
+        createdAt: now().toISOString(),
+      };
+      try {
+        return await repository.insertWaitlistEntry(entry);
+      } catch (error) {
+        if (/UNIQUE/i.test(String(error.message))) {
+          throw new DomainError('ALREADY_ON_WAITLIST', 'You are already on the waitlist for this tier');
+        }
+        throw error;
+      }
+    },
 
-export function addTier(eventId, { name, priceCents, capacity }) {
-  return request(`/api/events/${encodeURIComponent(eventId)}/tiers`, {
-    method: 'POST',
-    body: { name, priceCents, capacity },
-  });
-}
+    async listMine(actorId) {
+      const userId = requireActor(actorId);
+      const entries = await repository.listWaitlistForUser(userId);
+      return Promise.all(
+        entries.map(async (entry) => {
+          const [event, tier] = await Promise.all([
+            repository.findEvent(entry.eventId),
+            repository.findTier(entry.tierId),
+          ]);
+          const { userId: _hidden, ...visible } = entry;
+          return {
+            ...visible,
+            tierName: tier?.name,
+            priceCents: tier?.priceCents,
+            event: event && {
+              id: event.id,
+              title: event.title,
+              city: event.city,
+              venue: event.venue,
+              startsAt: event.startsAt,
+            },
+          };
+        }),
+      );
+    },
 
-export function publishEvent(eventId) {
-  return request(`/api/events/${encodeURIComponent(eventId)}/publish`, { method: 'POST' });
-}
+    async acceptOffer(actorId, entryId) {
+      const userId = requireActor(actorId);
+      const entry = await repository.findWaitlistEntry(entryId);
+      if (!entry) throw new DomainError('NOT_FOUND', 'Waitlist entry not found');
+      if (entry.userId !== userId) {
+        throw new DomainError('FORBIDDEN', 'Only the person who received this offer can accept it');
+      }
+      if (entry.status === 'expired') {
+        throw new DomainError('OFFER_EXPIRED', 'This waitlist offer has expired');
+      }
+      if (entry.status !== 'offered') {
+        throw new DomainError('INVALID_STATE', 'This waitlist entry does not have an active offer');
+      }
 
-export function unpublishEvent(eventId) {
-  return request(`/api/events/${encodeURIComponent(eventId)}/unpublish`, { method: 'POST' });
-}
+      const current = now();
+      if (entry.offerExpiresAt && entry.offerExpiresAt <= current.toISOString()) {
+        // Expire it atomically and pass the seats to the next person in line.
+        const expired = await repository.transitionWaitlistStatus(entry.id, 'offered', { status: 'expired' });
+        if (expired) {
+          await seatService.releaseSeatsAndOffer(entry.tierId, entry.quantity);
+        }
+        throw new DomainError('OFFER_EXPIRED', 'This waitlist offer has expired');
+      }
 
-// --- Bookings (attendee) ---
-export function createBooking({ tierId, quantity }) {
-  return request('/api/bookings', { method: 'POST', body: { tierId, quantity } });
-}
+      const accepted = await repository.transitionWaitlistStatus(entry.id, 'offered', {
+        status: 'accepted',
+        acceptedAt: current.toISOString(),
+      });
+      if (!accepted) {
+        throw new DomainError('OFFER_EXPIRED', 'This waitlist offer is no longer available');
+      }
 
-export function pay(reference, paymentToken) {
-  return request(`/api/bookings/${encodeURIComponent(reference)}/pay`, {
-    method: 'POST',
-    body: { paymentToken },
-  });
-}
+      try {
+        const booking = await bookingService.createBookingFromHeldSeats({
+          userId,
+          tierId: entry.tierId,
+          quantity: entry.quantity,
+        });
+        return { entry: accepted, booking };
+      } catch (error) {
+        // Give the seats back if booking creation unexpectedly failed.
+        await seatService.releaseSeatsAndOffer(entry.tierId, entry.quantity);
+        throw error;
+      }
+    },
 
-export function listMyBookings() {
-  return request('/api/bookings');
-}
+    async expireOffers() {
+      const nowIso = now().toISOString();
+      const overdue = await repository.listExpiredWaitlistOffers(nowIso);
+      const expired = [];
 
-export function previewRefund(reference) {
-  return request(`/api/bookings/${encodeURIComponent(reference)}/refund-preview`);
-}
+      for (const entry of overdue) {
+        const transitioned = await repository.transitionWaitlistStatus(entry.id, 'offered', { status: 'expired' });
+        if (transitioned) {
+          expired.push(transitioned);
+          await seatService.releaseSeatsAndOffer(entry.tierId, entry.quantity);
+        }
+      }
 
-export function cancelBooking(reference) {
-  return request(`/api/bookings/${encodeURIComponent(reference)}/cancel`, { method: 'POST' });
-}
-
-// --- Waitlist (attendee) ---
-export function joinWaitlist({ tierId, quantity = 1 }) {
-  return request('/api/waitlist', { method: 'POST', body: { tierId, quantity } });
-}
-
-export function listMyWaitlist() {
-  return request('/api/waitlist');
-}
-
-export function acceptWaitlistOffer(entryId) {
-  return request(`/api/waitlist/${encodeURIComponent(entryId)}/accept`, { method: 'POST' });
-}
-
-// --- Check-in (staff) ---
-export function checkinTicket({ token, eventId }) {
-  return request('/api/checkin', {
-    method: 'POST',
-    body: eventId ? { token, eventId } : { token },
-  });
+      return expired;
+    },
+  };
 }
