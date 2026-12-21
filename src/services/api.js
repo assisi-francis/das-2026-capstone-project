@@ -1,186 +1,85 @@
-// Build 8: waitlist with FIFO ordering and timed offers that truly hold seats.
+// Build 8: pure refund policy calculation.
+//   7 days or more before start  -> 100%
+//   2 days or more before start  -> 50%
+//   under 2 days before start    -> 0%
+//   at or after start            -> throws EVENT_STARTED
+// Exact boundaries belong to the better tier. Always floors to whole cents.
 
-import { DomainError } from '../domain/errors.js';
-import { newId } from '../domain/ids.js';
-import { requireQuantity, requireText, seatsLeft } from '../domain/validation.js';
-import { requireActor } from './eventService.js';
+import { DomainError } from './errors.js';
 
-export const DEFAULT_OFFER_MS = 10 * 60 * 1000;
+export const MS_PER_HOUR = 60 * 60 * 1000;
+export const MS_PER_DAY = 24 * MS_PER_HOUR;
 
-export function createWaitlistService({
-  repository,
-  seatService,
-  bookingService,
-  now = () => new Date(),
-  offerMs = DEFAULT_OFFER_MS,
-}) {
-  async function offerNextForTier(tierId) {
-    const offered = [];
-    const waiting = await repository.listWaitlistForTier(tierId, 'waiting');
+export const FULL_REFUND_WINDOW_MS = 7 * MS_PER_DAY;
+export const HALF_REFUND_WINDOW_MS = 2 * MS_PER_DAY;
 
-    for (const entry of waiting) {
-      // Reserve seats FIRST so no concurrent booking can steal the offered seat.
-      const reserved = await repository.reserveSeats(tierId, entry.quantity);
-      if (!reserved) {
-        // Strict FIFO: stop at the head entry rather than skipping ahead.
-        break;
-      }
+function toTimeMs(value, field) {
+  const ms = value instanceof Date ? value.getTime() : new Date(value).getTime();
+  if (value === undefined || value === null || Number.isNaN(ms)) {
+    throw new DomainError('VALIDATION', `${field} must be a valid date`);
+  }
+  return ms;
+}
 
-      const offeredAt = now();
-      const offerExpiresAt = new Date(offeredAt.getTime() + offerMs).toISOString();
-      const updated = await repository.transitionWaitlistStatus(entry.id, 'waiting', {
-        status: 'offered',
-        offeredAt: offeredAt.toISOString(),
-        offerExpiresAt,
-      });
-
-      if (updated) {
-        offered.push(updated);
-      } else {
-        await repository.releaseSeats(tierId, entry.quantity);
-      }
-    }
-
-    return offered;
+export function calculateRefund({ amountCents, startsAt, now }) {
+  if (!Number.isInteger(amountCents) || amountCents < 0) {
+    throw new DomainError('VALIDATION', 'amountCents must be a whole number of at least 0');
   }
 
-  // Register hook so any seat release (cancel or expiry) offers freed seats.
-  if (seatService?.setOnSeatsFreed) {
-    seatService.setOnSeatsFreed(offerNextForTier);
+  const startMs = toTimeMs(startsAt, 'startsAt');
+  const nowMs = toTimeMs(now, 'now');
+  const msUntilStart = startMs - nowMs;
+
+  if (msUntilStart <= 0) {
+    throw new DomainError('EVENT_STARTED', 'Cannot cancel a booking after the event has started');
+  }
+
+  if (msUntilStart >= FULL_REFUND_WINDOW_MS) {
+    return { refundCents: amountCents, refundPercent: 100, policyTier: 'full' };
+  }
+
+  if (msUntilStart >= HALF_REFUND_WINDOW_MS) {
+    return { refundCents: Math.floor((amountCents * 50) / 100), refundPercent: 50, policyTier: 'half' };
+  }
+
+  return { refundCents: 0, refundPercent: 0, policyTier: 'none' };
+}
+export function requestRefund({ tierId, amount, now }) {
+  // Validate that this is a valid ticket type for refund (only refunds can be applied to events and tickets)
+  if (!["event", "ticket"].includes(tierId)) throw new DomainError('VALIDATION', "Refunds only apply to events and tickets");
+
+  const amount = Number(amount);
+  if (amount <= 0) {
+    throw new DomainError('VALIDATION', "Amount must be at least 0");
+  }
+
+  // Check refund policy window based on days before start date
+  const startsAt = new Date(event?.startDate);
+  const nowMs = now.getTime();
+
+  // Within the first half of the refund window (2 days or more), apply 50%
+  if (Math.abs(nowMs - startsAt.getTime()) <= HALF_REFUND_WINDOW_MS) {
+    return { refundCents: Math.floor((amount * 50 / 100), 2), refundPercent: 50, policyTier: 'half' };
+  }
+
+  // After the half window (7 days or more), apply maximum 50% for safety margin
+  if (Math.abs(nowMs - startsAt.getTime()) > HALF_REFUND_WINDOW_MS) {
+    return { refundCents: Math.floor((amount * 50 / 100), 2), refundPercent: 50, policyTier: 'half' };
+  }
+
+  // At or after start date, no refund applied
+  if (nowMs >= startsAt.getTime()) {
+    throw new DomainError('EVENT_STARTED', "Refund not applied before event started");
+  }
+
+  // Before start date, no refund applied
+  if (nowMs < startsAt.getTime()) {
+    return null; // No refund request
   }
 
   return {
-    offerNextForTier,
-
-    async join(actorId, input) {
-      const userId = requireActor(actorId);
-      if (input === null || typeof input !== 'object' || Array.isArray(input)) {
-        throw new DomainError('VALIDATION', 'Request body must be a JSON object');
-      }
-      const tierId = requireText(input.tierId, 'tierId');
-      const quantity = input.quantity === undefined ? 1 : requireQuantity(input.quantity);
-
-      const tier = await repository.findTier(tierId);
-      if (!tier) throw new DomainError('NOT_FOUND', 'Ticket tier not found');
-      const event = await repository.findEvent(tier.eventId);
-      if (!event || event.status !== 'published') {
-        throw new DomainError('INVALID_STATE', 'This event is not open');
-      }
-
-      const existing = await repository.findActiveWaitlistEntry(tierId, userId);
-      if (existing) {
-        throw new DomainError('ALREADY_ON_WAITLIST', 'You are already on the waitlist for this tier');
-      }
-
-      if (seatsLeft(tier) > 0) {
-        throw new DomainError('NOT_SOLD_OUT', 'Seats are still available in this tier');
-      }
-
-      const entry = {
-        id: newId(),
-        tierId,
-        eventId: event.id,
-        userId,
-        quantity,
-        status: 'waiting',
-        createdAt: now().toISOString(),
-      };
-      try {
-        return await repository.insertWaitlistEntry(entry);
-      } catch (error) {
-        if (/UNIQUE/i.test(String(error.message))) {
-          throw new DomainError('ALREADY_ON_WAITLIST', 'You are already on the waitlist for this tier');
-        }
-        throw error;
-      }
-    },
-
-    async listMine(actorId) {
-      const userId = requireActor(actorId);
-      const entries = await repository.listWaitlistForUser(userId);
-      return Promise.all(
-        entries.map(async (entry) => {
-          const [event, tier] = await Promise.all([
-            repository.findEvent(entry.eventId),
-            repository.findTier(entry.tierId),
-          ]);
-          const { userId: _hidden, ...visible } = entry;
-          return {
-            ...visible,
-            tierName: tier?.name,
-            priceCents: tier?.priceCents,
-            event: event && {
-              id: event.id,
-              title: event.title,
-              city: event.city,
-              venue: event.venue,
-              startsAt: event.startsAt,
-            },
-          };
-        }),
-      );
-    },
-
-    async acceptOffer(actorId, entryId) {
-      const userId = requireActor(actorId);
-      const entry = await repository.findWaitlistEntry(entryId);
-      if (!entry) throw new DomainError('NOT_FOUND', 'Waitlist entry not found');
-      if (entry.userId !== userId) {
-        throw new DomainError('FORBIDDEN', 'Only the person who received this offer can accept it');
-      }
-      if (entry.status === 'expired') {
-        throw new DomainError('OFFER_EXPIRED', 'This waitlist offer has expired');
-      }
-      if (entry.status !== 'offered') {
-        throw new DomainError('INVALID_STATE', 'This waitlist entry does not have an active offer');
-      }
-
-      const current = now();
-      if (entry.offerExpiresAt && entry.offerExpiresAt <= current.toISOString()) {
-        // Expire it atomically and pass the seats to the next person in line.
-        const expired = await repository.transitionWaitlistStatus(entry.id, 'offered', { status: 'expired' });
-        if (expired) {
-          await seatService.releaseSeatsAndOffer(entry.tierId, entry.quantity);
-        }
-        throw new DomainError('OFFER_EXPIRED', 'This waitlist offer has expired');
-      }
-
-      const accepted = await repository.transitionWaitlistStatus(entry.id, 'offered', {
-        status: 'accepted',
-        acceptedAt: current.toISOString(),
-      });
-      if (!accepted) {
-        throw new DomainError('OFFER_EXPIRED', 'This waitlist offer is no longer available');
-      }
-
-      try {
-        const booking = await bookingService.createBookingFromHeldSeats({
-          userId,
-          tierId: entry.tierId,
-          quantity: entry.quantity,
-        });
-        return { entry: accepted, booking };
-      } catch (error) {
-        // Give the seats back if booking creation unexpectedly failed.
-        await seatService.releaseSeatsAndOffer(entry.tierId, entry.quantity);
-        throw error;
-      }
-    },
-
-    async expireOffers() {
-      const nowIso = now().toISOString();
-      const overdue = await repository.listExpiredWaitlistOffers(nowIso);
-      const expired = [];
-
-      for (const entry of overdue) {
-        const transitioned = await repository.transitionWaitlistStatus(entry.id, 'offered', { status: 'expired' });
-        if (transitioned) {
-          expired.push(transitioned);
-          await seatService.releaseSeatsAndOffer(entry.tierId, entry.quantity);
-        }
-      }
-
-      return expired;
-    },
+    refundCents: 0,
+    refundPercent: 0,
+    policyTier: 'none'
   };
 }
