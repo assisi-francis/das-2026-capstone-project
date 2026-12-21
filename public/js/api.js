@@ -1,50 +1,52 @@
-// Input rules shared by the Build 1 in-memory store and the Build 4 services.
-// Pure functions: they return a clean value or throw a DomainError.
+// Build 9: signed tokens (HS256, the same format as a JWT) with node:crypto.
+//
+// A token is three base64url parts joined by dots:  header.payload.signature
+// The server signs the first two parts with a secret only it knows. Anyone can
+// READ a token, but nobody can change it without breaking the signature.
+// So a token proves who the user is and what role they have, with no database
+// lookup on every request.
 
-import { DomainError } from './errors.js';
+import { createHmac, timingSafeEqual } from 'node:crypto';
 
-export const MAX_TICKETS_PER_BOOKING = 10;
+const encode = (value) => Buffer.from(JSON.stringify(value)).toString('base64url');
+const sign = (data, secret) => createHmac('sha256', secret).update(data).digest();
 
-export function requireText(value, field) {
-  if (typeof value !== 'string' || value.trim() === '') {
-    throw new DomainError('VALIDATION', `${field} is required`);
+function requireSecret(secret) {
+  if (typeof secret !== 'string' || secret.length < 16) {
+    throw new TypeError('The signing secret must be a string of at least 16 characters');
   }
-  return value.trim();
 }
 
-export function requireWholeNumber(value, field, min) {
-  if (!Number.isInteger(value) || value < min) {
-    throw new DomainError('VALIDATION', `${field} must be a whole number of at least ${min}`);
+// claims: for example { sub: userId, role: 'attendee' }
+export function signToken(claims, secret, { expiresInSeconds = 8 * 60 * 60, now = Date.now } = {}) {
+  requireSecret(secret);
+  const issuedAt = Math.floor(now() / 1000);
+  const header = encode({ alg: 'HS256', typ: 'JWT' });
+  const payload = encode({ ...claims, iat: issuedAt, exp: issuedAt + expiresInSeconds });
+  const signature = sign(`${header}.${payload}`, secret).toString('base64url');
+  return `${header}.${payload}.${signature}`;
+}
+
+// Returns the claims, or null for anything wrong: not a token, edited, signed
+// with another secret, the wrong algorithm, or expired.
+export function verifyToken(token, secret, { now = Date.now } = {}) {
+  requireSecret(secret);
+  const parts = String(token).split('.');
+  if (parts.length !== 3) return null;
+  const [header, payload, signature] = parts;
+
+  try {
+    // Only HS256 is accepted. A token that says alg is "none" is refused.
+    if (JSON.parse(Buffer.from(header, 'base64url').toString()).alg !== 'HS256') return null;
+
+    const expected = sign(`${header}.${payload}`, secret);
+    const actual = Buffer.from(signature, 'base64url');
+    if (actual.length !== expected.length || !timingSafeEqual(actual, expected)) return null;
+
+    const claims = JSON.parse(Buffer.from(payload, 'base64url').toString());
+    if (typeof claims.exp !== 'number' || claims.exp <= now() / 1000) return null;
+    return claims;
+  } catch {
+    return null;
   }
-  return value;
-}
-
-export function requireDate(value, field) {
-  const date = new Date(value);
-  if (value === undefined || value === null || Number.isNaN(date.getTime())) {
-    throw new DomainError('VALIDATION', `${field} must be a valid date`);
-  }
-  return date.toISOString();
-}
-
-export function requireQuantity(quantity) {
-  if (!Number.isInteger(quantity) || quantity < 1 || quantity > MAX_TICKETS_PER_BOOKING) {
-    throw new DomainError('VALIDATION', `quantity must be between 1 and ${MAX_TICKETS_PER_BOOKING}`);
-  }
-  return quantity;
-}
-
-export function seatsLeft(tier) {
-  return tier.capacity - tier.sold;
-}
-
-// The SOLD_OUT error, with a message that says how many seats are left.
-export function soldOutError(tier) {
-  const left = seatsLeft(tier);
-  const message = left <= 0 ? `${tier.name} is sold out` : `Only ${left} ticket(s) left in ${tier.name}`;
-  return new DomainError('SOLD_OUT', message, { seatsLeft: Math.max(left, 0) });
-}
-
-export function assertSeatsAvailable(tier, quantity) {
-  if (seatsLeft(tier) < quantity) throw soldOutError(tier);
 }
