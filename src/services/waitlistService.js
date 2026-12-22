@@ -22,8 +22,9 @@ export function createWaitlistService({
       // Reserve seats FIRST so no concurrent booking can steal the offered seat.
       const reserved = await repository.reserveSeats(tierId, entry.quantity);
       if (!reserved) {
-        // Strict FIFO: stop at the head entry rather than skipping ahead.
-        break;
+        // This waiter's full party does not fit yet. Keep them waiting in
+        // place and let smaller parties behind them use the freed seats.
+        continue;
       }
 
       const offeredAt = now();
@@ -47,6 +48,22 @@ export function createWaitlistService({
   // Register hook so any seat release (cancel or expiry) offers freed seats.
   if (seatService?.setOnSeatsFreed) {
     seatService.setOnSeatsFreed(offerNextForTier);
+  }
+
+  async function expireExpiredOffers() {
+    const nowIso = now().toISOString();
+    const overdue = await repository.listExpiredWaitlistOffers(nowIso);
+    const expired = [];
+
+    for (const entry of overdue) {
+      const transitioned = await repository.transitionWaitlistStatus(entry.id, 'offered', { status: 'expired' });
+      if (transitioned) {
+        expired.push(transitioned);
+        await seatService.releaseSeatsAndOffer(entry.tierId, entry.quantity);
+      }
+    }
+
+    return expired;
   }
 
   return {
@@ -97,6 +114,9 @@ export function createWaitlistService({
 
     async listMine(actorId) {
       const userId = requireActor(actorId);
+      // Lazy sweep: an overdue offer is expired and passed on as soon as a
+      // waiter looks at their waitlist, even if the maintenance job has not run.
+      await expireExpiredOffers();
       const entries = await repository.listWaitlistForUser(userId);
       return Promise.all(
         entries.map(async (entry) => {
@@ -168,19 +188,7 @@ export function createWaitlistService({
     },
 
     async expireOffers() {
-      const nowIso = now().toISOString();
-      const overdue = await repository.listExpiredWaitlistOffers(nowIso);
-      const expired = [];
-
-      for (const entry of overdue) {
-        const transitioned = await repository.transitionWaitlistStatus(entry.id, 'offered', { status: 'expired' });
-        if (transitioned) {
-          expired.push(transitioned);
-          await seatService.releaseSeatsAndOffer(entry.tierId, entry.quantity);
-        }
-      }
-
-      return expired;
+      return expireExpiredOffers();
     },
   };
 }

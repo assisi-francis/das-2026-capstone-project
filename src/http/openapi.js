@@ -338,7 +338,7 @@ export const openApiDocument = {
       post: {
         tags: ['Bookings'],
         summary: 'Cancel a booking',
-        description: 'Cancels a `pending` booking or refunds a `paid` booking according to the refund policy (7d+ 100%, 2d+ 50%, <2d 0%). Releases seats exactly once and offers them to the waitlist. (S09)',
+        description: 'Cancels a `pending` booking or refunds a `paid` booking according to the refund policy (7d+ 100%, 2d+ 50%, <2d 0%). Releases seats exactly once and offers them to the waitlist. If the refund gateway fails, the booking stays `paid`, no seats are released, and the request can be retried. (S09)',
         operationId: 'cancel',
         security: asUser,
         parameters: [referenceParam],
@@ -348,6 +348,7 @@ export const openApiDocument = {
           403: errors.forbidden,
           404: errors.notFound,
           409: errorResponse('Already cancelled/refunded/checked in, or the event has started.', ['INVALID_TRANSITION', 'EVENT_STARTED']),
+          502: errorResponse('The refund could not be processed; the booking stayed paid and seats were not released.', ['REFUND_FAILED']),
         },
       },
     },

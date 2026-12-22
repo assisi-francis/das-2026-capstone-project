@@ -135,6 +135,39 @@ for (const [name, makeRepository] of Object.entries({ memory: createMemoryReposi
         assert.equal(gateway.totalRefundedCents, 5000);
         assert.equal((await call('GET', `/api/events/${event.id}`)).body.tiers[0].seatsLeft, 2);
       });
+
+      it('keeps the booking paid and releases no seats if the refund gateway fails, and a retry succeeds once', async () => {
+        const { event, tier } = await setupEvent({ daysFromNow: 10, capacity: 2, priceCents: 5000 });
+        const paid = await bookAndPay('ada', tier.id, 1);
+        const realRefund = gateway.refund;
+
+        gateway.refund = async () => {
+          throw new Error('gateway down');
+        };
+        const failed = await call('POST', `/api/bookings/${paid.reference}/cancel`, { user: 'ada' });
+        assert.equal(failed.status, 502);
+        assert.equal(failed.body.error.code, 'REFUND_FAILED');
+        const afterFailure = (await call('GET', `/api/bookings/${paid.reference}`, { user: 'ada' })).body;
+        assert.equal(afterFailure.status, 'paid');
+        assert.ok(afterFailure.refundCents == null);
+        assert.equal((await call('GET', `/api/events/${event.id}`)).body.tiers[0].seatsLeft, 1);
+        assert.equal(gateway.refundCount, 0);
+
+        gateway.refund = async () => ({ status: 'failed' });
+        const failedAgain = await call('POST', `/api/bookings/${paid.reference}/cancel`, { user: 'ada' });
+        assert.equal(failedAgain.status, 502);
+        assert.equal(failedAgain.body.error.code, 'REFUND_FAILED');
+        assert.equal((await call('GET', `/api/bookings/${paid.reference}`, { user: 'ada' })).body.status, 'paid');
+
+        gateway.refund = realRefund;
+        const retried = await call('POST', `/api/bookings/${paid.reference}/cancel`, { user: 'ada' });
+        assert.equal(retried.status, 200);
+        assert.equal(retried.body.status, 'refunded');
+        assert.equal(retried.body.refundCents, 5000);
+        assert.equal(gateway.refundCount, 1);
+        assert.equal(gateway.totalRefundedCents, 5000);
+        assert.equal((await call('GET', `/api/events/${event.id}`)).body.tiers[0].seatsLeft, 2);
+      });
     });
 
     describe('S10 unpaid bookings expire', () => {
@@ -234,6 +267,60 @@ for (const [name, makeRepository] of Object.entries({ memory: createMemoryReposi
         });
         assert.equal(paid.status, 200);
         assert.equal(paid.body.status, 'paid');
+      });
+
+      it('does not let a large head-of-line waiter block a smaller waiter behind them', async () => {
+        const { tier } = await setupEvent({ daysFromNow: 10, capacity: 3 });
+        const bigHolder = (
+          await call('POST', '/api/bookings', { user: 'holder-big', body: { tierId: tier.id, quantity: 2 } })
+        ).body;
+        const smallHolder = (
+          await call('POST', '/api/bookings', { user: 'holder-small', body: { tierId: tier.id, quantity: 1 } })
+        ).body;
+        const entryA = (await call('POST', '/api/waitlist', { user: 'user-a', body: { tierId: tier.id, quantity: 2 } })).body;
+        const entryB = (await call('POST', '/api/waitlist', { user: 'user-b', body: { tierId: tier.id, quantity: 1 } })).body;
+
+        // One seat frees up: A wants two, so B gets it instead of the line stalling.
+        await call('POST', `/api/bookings/${smallHolder.reference}/cancel`, { user: 'holder-small' });
+        const listAAfterOne = (await call('GET', '/api/waitlist', { user: 'user-a' })).body.entries;
+        const listBAfterOne = (await call('GET', '/api/waitlist', { user: 'user-b' })).body.entries;
+        assert.equal(listAAfterOne.find((entry) => entry.id === entryA.id).status, 'waiting');
+        assert.equal(listBAfterOne.find((entry) => entry.id === entryB.id).status, 'offered');
+
+        // Two more seats free up: A is still next in line and gets its full party.
+        await call('POST', `/api/bookings/${bigHolder.reference}/cancel`, { user: 'holder-big' });
+        const listAAfterMore = (await call('GET', '/api/waitlist', { user: 'user-a' })).body.entries;
+        assert.equal(listAAfterMore.find((entry) => entry.id === entryA.id).status, 'offered');
+      });
+
+      it('expires an overdue offer lazily when someone lists their waitlist, without the maintenance job', async () => {
+        const { event, tier } = await setupEvent({ daysFromNow: 10, capacity: 1 });
+        const holder = (await call('POST', '/api/bookings', { user: 'holder', body: { tierId: tier.id, quantity: 1 } })).body;
+        const entryA = (await call('POST', '/api/waitlist', { user: 'user-a', body: { tierId: tier.id } })).body;
+        const entryB = (await call('POST', '/api/waitlist', { user: 'user-b', body: { tierId: tier.id } })).body;
+        await call('POST', `/api/bookings/${holder.reference}/cancel`, { user: 'holder' });
+
+        clock.advance(OFFER_MS + 1000);
+        const listB = (await call('GET', '/api/waitlist', { user: 'user-b' })).body.entries;
+        assert.equal(listB.find((entry) => entry.id === entryB.id).status, 'offered');
+        const listA = (await call('GET', '/api/waitlist', { user: 'user-a' })).body.entries;
+        assert.equal(listA.find((entry) => entry.id === entryA.id).status, 'expired');
+        // The seat is held for B now, not left free for a random buyer.
+        assert.equal((await call('GET', `/api/events/${event.id}`)).body.tiers[0].seatsLeft, 0);
+      });
+
+      it('frees an overdue offer seat before a new booking so a stranger can buy it', async () => {
+        const { event, tier } = await setupEvent({ daysFromNow: 10, capacity: 1 });
+        const holder = (await call('POST', '/api/bookings', { user: 'holder', body: { tierId: tier.id, quantity: 1 } })).body;
+        const entryA = (await call('POST', '/api/waitlist', { user: 'user-a', body: { tierId: tier.id } })).body;
+        await call('POST', `/api/bookings/${holder.reference}/cancel`, { user: 'holder' });
+
+        clock.advance(OFFER_MS + 1000);
+        const stranger = await call('POST', '/api/bookings', { user: 'stranger', body: { tierId: tier.id, quantity: 1 } });
+        assert.equal(stranger.status, 201);
+        const listA = (await call('GET', '/api/waitlist', { user: 'user-a' })).body.entries;
+        assert.equal(listA.find((entry) => entry.id === entryA.id).status, 'expired');
+        assert.equal((await call('GET', `/api/events/${event.id}`)).body.tiers[0].seatsLeft, 0);
       });
     });
   });

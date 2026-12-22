@@ -97,6 +97,37 @@ export function listMyBookings() {
   return request('/api/bookings');
 }
 
+export function previewRefund(reference) {
+  return request(`/api/bookings/${encodeURIComponent(reference)}/refund-preview`);
+}
+
+export function cancelBooking(reference) {
+  return request(`/api/bookings/${encodeURIComponent(reference)}/cancel`, { method: 'POST' });
+}
+
+// ---- waitlist (attendee) ----
+
+export function joinWaitlist({ tierId, quantity = 1 }) {
+  return request('/api/waitlist', { method: 'POST', body: { tierId, quantity } });
+}
+
+export function listMyWaitlist() {
+  return request('/api/waitlist');
+}
+
+export function acceptWaitlistOffer(entryId) {
+  return request(`/api/waitlist/${encodeURIComponent(entryId)}/accept`, { method: 'POST' });
+}
+
+// ---- check-in (staff) ----
+
+export function checkinTicket({ token, eventId }) {
+  return request('/api/checkin', {
+    method: 'POST',
+    body: eventId ? { token, eventId } : { token },
+  });
+}
+
 // ---- organizer ----
 
 // GET /api/my/events -> { events: [...] }, drafts included

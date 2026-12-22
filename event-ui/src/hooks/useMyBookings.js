@@ -1,9 +1,11 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { listMyBookings } from '../api/api.js';
 
 // loading -> ready | empty | error, same pattern as useEvents.
 export function useMyBookings() {
   const [state, setState] = useState({ bookings: [], status: 'loading', error: '' });
+  const [reloadKey, setReloadKey] = useState(0);
+  const reload = useCallback(() => setReloadKey((key) => key + 1), []);
 
   useEffect(() => {
     let cancelled = false;
@@ -17,7 +19,7 @@ export function useMyBookings() {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [reloadKey]);
 
-  return state;
+  return { ...state, reload };
 }
