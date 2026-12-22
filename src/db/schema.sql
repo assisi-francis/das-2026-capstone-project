@@ -50,11 +50,35 @@ CREATE TABLE IF NOT EXISTS bookings (
   amount_cents  INTEGER NOT NULL CHECK (typeof(amount_cents) = 'integer' AND amount_cents >= 0),
   status        TEXT NOT NULL CHECK (status IN ('pending', 'paid', 'cancelled', 'refunded', 'checked_in')),
   charge_id     TEXT,
+  refund_id     TEXT,
+  refund_cents  INTEGER CHECK (refund_cents IS NULL OR (typeof(refund_cents) = 'integer' AND refund_cents >= 0)),
+  hold_until    TEXT,
   created_at    TEXT NOT NULL,
   paid_at       TEXT,
-  cancelled_at  TEXT
+  cancelled_at  TEXT,
+  refunded_at   TEXT,
+  checked_in_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS waitlist_entries (
+  id               TEXT PRIMARY KEY,
+  tier_id          TEXT NOT NULL REFERENCES ticket_tiers (id) ON DELETE CASCADE,
+  event_id         TEXT NOT NULL REFERENCES events (id) ON DELETE CASCADE,
+  user_id          TEXT NOT NULL REFERENCES users (id),
+  quantity         INTEGER NOT NULL CHECK (typeof(quantity) = 'integer' AND quantity BETWEEN 1 AND 10),
+  status           TEXT NOT NULL CHECK (status IN ('waiting', 'offered', 'accepted', 'expired', 'cancelled')),
+  created_at       TEXT NOT NULL,
+  offered_at       TEXT,
+  offer_expires_at TEXT,
+  accepted_at      TEXT
 );
 
 CREATE INDEX IF NOT EXISTS ticket_tiers_event_id ON ticket_tiers (event_id);
 CREATE INDEX IF NOT EXISTS bookings_tier_id ON bookings (tier_id);
 CREATE INDEX IF NOT EXISTS bookings_user_id ON bookings (user_id);
+CREATE INDEX IF NOT EXISTS bookings_status_hold_until ON bookings (status, hold_until);
+CREATE INDEX IF NOT EXISTS waitlist_tier_status_created ON waitlist_entries (tier_id, status, created_at);
+CREATE INDEX IF NOT EXISTS waitlist_user_id ON waitlist_entries (user_id);
+CREATE UNIQUE INDEX IF NOT EXISTS waitlist_active_user_tier
+  ON waitlist_entries (tier_id, user_id)
+  WHERE status IN ('waiting', 'offered');

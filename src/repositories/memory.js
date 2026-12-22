@@ -13,6 +13,8 @@ export function createMemoryRepository() {
   const events = new Map(); // eventId -> event
   const tiers = new Map(); // tierId -> tier
   const bookings = new Map(); // reference -> booking  (O(1) lookup by reference)
+  const waitlist = new Map(); // entryId -> waitlistEntry
+  let waitlistSeq = 0;
 
   return {
     async insertUser(user) {
@@ -92,6 +94,84 @@ export function createMemoryRepository() {
     async updateBooking(booking) {
       bookings.set(booking.reference, copy(booking));
       return copy(booking);
+    },
+    // Atomic compare-and-set: updates only if current status is in expectedStatuses.
+    async transitionBookingStatus(reference, expectedStatuses, patch) {
+      const current = bookings.get(reference);
+      if (!current || !expectedStatuses.includes(current.status)) return null;
+      const updated = { ...current, ...patch };
+      bookings.set(reference, copy(updated));
+      return copy(updated);
+    },
+    async checkInBooking(reference, checkedInAt) {
+      return this.transitionBookingStatus(reference, ['paid'], { status: 'checked_in', checkedInAt });
+    },
+    async listExpiredPendingBookings(nowIso) {
+      return [...bookings.values()]
+        .filter((b) => b.status === 'pending' && b.holdUntil && b.holdUntil <= nowIso)
+        .map(copy);
+    },
+
+    async insertWaitlistEntry(entry) {
+      for (const existing of waitlist.values()) {
+        if (
+          existing.tierId === entry.tierId &&
+          existing.userId === entry.userId &&
+          (existing.status === 'waiting' || existing.status === 'offered')
+        ) {
+          throw new Error('UNIQUE constraint failed: waitlist_active_user_tier');
+        }
+      }
+      waitlistSeq += 1;
+      const stored = { ...copy(entry), _seq: waitlistSeq };
+      waitlist.set(entry.id, stored);
+      const { _seq, ...clean } = stored;
+      return copy(clean);
+    },
+    async findWaitlistEntry(id) {
+      const found = waitlist.get(id);
+      if (!found) return undefined;
+      const { _seq, ...clean } = found;
+      return copy(clean);
+    },
+    async findActiveWaitlistEntry(tierId, userId) {
+      for (const entry of waitlist.values()) {
+        if (
+          entry.tierId === tierId &&
+          entry.userId === userId &&
+          (entry.status === 'waiting' || entry.status === 'offered')
+        ) {
+          const { _seq, ...clean } = entry;
+          return copy(clean);
+        }
+      }
+      return undefined;
+    },
+    async listWaitlistForTier(tierId, status) {
+      return [...waitlist.values()]
+        .filter((entry) => entry.tierId === tierId && (status === undefined || entry.status === status))
+        .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a._seq - b._seq)
+        .map(({ _seq, ...clean }) => copy(clean));
+    },
+    async listWaitlistForUser(userId) {
+      return [...waitlist.values()]
+        .filter((entry) => entry.userId === userId)
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b._seq - a._seq)
+        .map(({ _seq, ...clean }) => copy(clean));
+    },
+    async listExpiredWaitlistOffers(nowIso) {
+      return [...waitlist.values()]
+        .filter((entry) => entry.status === 'offered' && entry.offerExpiresAt && entry.offerExpiresAt <= nowIso)
+        .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a._seq - b._seq)
+        .map(({ _seq, ...clean }) => copy(clean));
+    },
+    async transitionWaitlistStatus(id, expectedStatus, patch) {
+      const current = waitlist.get(id);
+      if (!current || current.status !== expectedStatus) return null;
+      const updated = { ...current, ...patch };
+      waitlist.set(id, updated);
+      const { _seq, ...clean } = updated;
+      return copy(clean);
     },
 
     close() {},

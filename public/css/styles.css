@@ -3,7 +3,11 @@
   --ink: #161a1c;
   --muted: #4a5356;
   --green: #0b7a41;
+  --green-soft: #e6f4ec;
   --red: #b3261e;
+  --red-soft: #fbeae9;
+  --amber: #9a6700;
+  --amber-soft: #fff8e1;
   --card: #ffffff;
   --line: #c9d2d4;
 }
@@ -17,45 +21,95 @@ body {
 }
 main { max-width: 960px; margin: 0 auto; padding: 24px 16px 64px; }
 .site-header {
-  display: flex; justify-content: space-between; align-items: center;
-  padding: 16px; background: var(--ink);
+  display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px;
+  padding: 14px 20px; background: var(--ink);
 }
 .site-header a { color: #fff; text-decoration: none; font-weight: 600; }
 .site-header a:hover, .site-header a:focus-visible { text-decoration: underline; }
+.site-nav { display: flex; flex-wrap: wrap; align-items: center; gap: 16px; }
+.nav-user { display: flex; align-items: center; gap: 10px; color: #fff; font-size: 0.92rem; }
+.nav-name { opacity: 0.9; }
+.nav-logout {
+  padding: 6px 12px; font-size: 0.85rem; background: transparent;
+  color: #fff; border: 1px solid rgba(255, 255, 255, 0.5);
+}
 a { color: var(--green); }
 :focus-visible { outline: 3px solid #1a73e8; outline-offset: 2px; }
 
 .filters { display: flex; flex-wrap: wrap; gap: 16px; align-items: flex-end; margin: 16px 0 24px; }
-.field { display: flex; flex-direction: column; gap: 4px; }
+.field { display: flex; flex-direction: column; gap: 4px; flex: 1 1 160px; }
+.field-row { display: flex; flex-wrap: wrap; gap: 16px; }
+.stack-form { display: flex; flex-direction: column; gap: 14px; }
 label { font-weight: 600; }
 input, select {
   font: inherit; padding: 8px 10px; border: 1px solid var(--muted);
-  border-radius: 8px; background: #fff; min-width: 160px;
+  border-radius: 8px; background: #fff; min-width: 140px;
 }
 button {
   font: inherit; font-weight: 600; padding: 10px 18px; border-radius: 8px;
-  border: 1px solid var(--muted); background: #fff; cursor: pointer;
+  border: 1px solid var(--muted); background: #fff; color: var(--ink); cursor: pointer;
 }
 button.primary { background: var(--green); border-color: var(--green); color: #fff; }
+button.secondary { background: #fff; border-color: var(--green); color: var(--green); }
+button.danger { background: var(--red); border-color: var(--red); color: #fff; }
 button:disabled { background: var(--line); border-color: var(--line); color: var(--muted); cursor: not-allowed; }
 
-.event-list, .tier-list { list-style: none; padding: 0; margin: 0; display: grid; gap: 16px; }
+.event-list, .tier-list, .ticket-list { list-style: none; padding: 0; margin: 0; display: grid; gap: 16px; }
 .event-list { grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); }
 .card, .tier, #checkout {
   background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 16px;
 }
-.card h2 { margin: 0 0 8px; font-size: 1.25rem; }
+.card h2, .card h3 { margin: 0 0 6px; }
+.card h2 { font-size: 1.25rem; }
+.section-heading { margin: 28px 0 12px; }
 .meta { margin: 0; color: var(--muted); }
 .price { margin: 8px 0 0; font-weight: 700; font-size: 1.15rem; }
 .status { color: var(--muted); }
-.error { color: var(--red); font-weight: 600; min-height: 1.5em; margin: 8px 0 0; }
-.badge { display: inline-block; margin: 8px 0 0; padding: 2px 10px; border-radius: 999px; font-weight: 700; }
-.badge-soldout { background: var(--red); color: #fff; }
+.error { color: var(--red); font-weight: 600; min-height: 1.2em; margin: 6px 0 0; }
+.error:empty, .success:empty, .countdown-inline:empty { display: none; }
+.success { color: var(--green); font-weight: 600; margin: 6px 0 0; }
+.badge {
+  display: inline-block; padding: 2px 10px; border-radius: 999px;
+  font-weight: 700; font-size: 0.85rem; text-transform: capitalize;
+  background: var(--line); color: var(--ink);
+}
+.badge-soldout, .badge-cancelled, .badge-expired { background: var(--red); color: #fff; }
+.badge-paid, .badge-published, .badge-checked_in, .badge-accepted { background: var(--green); color: #fff; }
+.badge-pending, .badge-offered, .badge-waiting, .badge-draft { background: var(--amber-soft); color: var(--amber); border: 1px solid var(--amber); }
+.badge-refunded { background: var(--line); color: var(--ink); }
+
+.auth-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 20px; }
+.pager { display: flex; align-items: center; justify-content: center; gap: 16px; margin-top: 24px; }
 
 .tier { display: grid; gap: 8px; }
 .tier h3 { margin: 0; }
-.tier-form, .pay-form { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; }
+.tier-form, .pay-form, .tier-add-form { display: flex; flex-wrap: wrap; gap: 12px; align-items: flex-end; }
 .tier-form input { min-width: 0; width: 6rem; }
+.waitlist-action { margin-top: 4px; }
+.mini-tier-list { margin: 10px 0; padding-left: 20px; }
+
+.ticket-header { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; }
+.row-actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 12px; }
+.confirm-area:empty { display: none; }
+.confirm-area { margin-top: 12px; padding: 12px; border-radius: 8px; background: var(--amber-soft); border: 1px solid var(--amber); }
+.confirm-text { margin: 0; font-weight: 600; }
+
+.qr-box { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; margin-top: 14px; }
+.qr-svg { border: 1px solid var(--line); border-radius: 8px; background: #fff; }
+.qr-caption { font-size: 0.9rem; }
+.token-preview {
+  display: block; max-width: 100%; overflow-wrap: anywhere;
+  font-size: 0.78rem; padding: 6px 8px; border-radius: 6px;
+  background: var(--bg); border: 1px solid var(--line);
+}
+
 #checkout { margin-top: 24px; border-color: var(--green); }
 #checkout:empty { display: none; }
 .countdown { font-size: 1.5rem; font-weight: 700; font-variant-numeric: tabular-nums; }
+.countdown-inline { font-weight: 700; color: var(--amber); margin: 8px 0 0; font-variant-numeric: tabular-nums; }
+
+.checkin-result:empty { display: none; }
+.checkin-result { margin-top: 18px; padding: 16px; border-radius: 10px; }
+.checkin-result h2 { margin: 0 0 6px; }
+.checkin-ok { background: var(--green-soft); border: 2px solid var(--green); color: var(--ink); }
+.checkin-bad { background: var(--red-soft); border: 2px solid var(--red); color: var(--ink); }

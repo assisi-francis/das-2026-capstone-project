@@ -44,3 +44,18 @@ Every time you give an AI tool a significant prompt, add an entry. Three lines e
 - **Why a lock variable or a second check does not work:** A second check reads the same stale number, because every request can read before any of them writes; checking twice only makes the gap smaller, not gone. A lock variable lives in one Node process, so a second server process (or a script writing to the same database) never sees it, and a forgotten unlock after an error blocks every later booking.
 - **What was wrong (or "nothing"):** If saving the booking failed after the seat was taken, the seat stayed taken forever; added a `releaseSeats` in a `catch`. I checked that the test fails without the fix by putting the Build 4 lines back: all 4 oversell tests failed, then passed again with the fix. Known gap for Build 8: two cancel requests at the same moment could both pass the status check (refunds must release seats exactly once).
 
+
+## Build 7 (frontend connected)
+- **What I asked:** Connect `public/` vanilla ES module pages to the real API using `Authorization: Bearer <token>`, adding `session.js`, `login.html`, `tickets.html`, and `organizer.html`.
+- **What came back:** Replaced mock `public/js/api.js` with `fetch` + bearer token handling and 401 session expiry redirect, added `renderHeader()` in `ui.js`, and implemented `login`, `tickets`, and `organizer` pages with loading/error states and `el()`/`textContent` only.
+- **What was wrong (or "nothing"):** `home.js` previously assumed every event always had at least one tier (`Math.min(...prices)`), which would display `Infinity` for tierless summaries from `/api/events`; switched to `event.minPriceCents` and added pagination controls.
+
+## Build 8 (refunds, waitlist, expiry)
+- **What I asked:** Add `clock.js`, `refundPolicy.js`, idempotent mock refunds, atomic compare-and-set cancel/expiry, waitlist FIFO offers that hold seats, maintenance job, UI refund preview/waitlist/countdown, and boundary/concurrency tests.
+- **What came back:** Pure `calculateRefund`, `seatService.js`, `waitlistService.js`, updated `bookingService.js`, `src/jobs/maintenance.js`, schema migrations for existing SQLite DBs, and UI updates on `event.html` and `tickets.html`.
+- **What was wrong (or "nothing"):** An existing Build 4 test asserted paid bookings could not be cancelled "for now"; updated it to match Build 8 S09 refund behaviour. Also updated `sqliteRepository.test.js` because newly created bookings now include `holdUntil`.
+
+## Build 9 (QR check-in, CI, security)
+- **What I asked:** Add separate-secret HMAC-SHA256 QR ticket tokens (no PII, no default secret), vendored `public/js/qr.js`, atomic staff check-in route and page, CSP/security headers, IP rate limiting, GitHub Actions CI, `.env.example`, and `docs/security-checklist.md`.
+- **What came back:** `src/lib/ticketToken.js`, `src/services/checkinService.js`, `src/http/securityHeaders.js`, `src/lib/rateLimit.js`, `public/js/qr.js`, `public/checkin.html`, `.github/workflows/ci.yml`, `.env.example`, and tests.
+- **What was wrong (or "nothing"):** `/docs` loads the Scalar API reference from a CDN with an inline script (checked by `test/httpApp.test.js`), so `securityHeaders.js` skips the strict `script-src 'self'` CSP only on `/docs` while enforcing it on every application page and API route.
