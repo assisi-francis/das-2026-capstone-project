@@ -1,64 +1,79 @@
-import * as api from '../api.js';
-import { loadSession } from '../session.js';
-import { el, clear, formatDate, renderHeader } from '../ui.js';
+// Build 9: staff door check-in using signed QR tokens and an atomic UPDATE
+// so two simultaneous scans of the same ticket admit exactly one person.
 
-renderHeader();
+import { DomainError } from '../domain/errors.js';
+import { requireText } from '../domain/validation.js';
+import { verifyTicketToken } from '../lib/ticketToken.js';
 
-const session = loadSession();
-if (!session) {
-  location.href = `/login?next=${encodeURIComponent('/checkin')}`;
-}
+export function createCheckinService({ repository, ticketSecret, now = () => new Date() }) {
+  return {
+    async checkin(input) {
+      if (input === null || typeof input !== 'object' || Array.isArray(input)) {
+        throw new DomainError('VALIDATION', 'Request body must be a JSON object');
+      }
+      const token = requireText(input.token, 'token');
+      const expectedEventId = input.eventId === undefined || input.eventId === ''
+        ? undefined
+        : requireText(input.eventId, 'eventId');
 
-const form = document.querySelector('#checkin-form');
-const eventSelect = document.querySelector('#eventId');
-const tokenInput = document.querySelector('#token');
-const resultBox = document.querySelector('#result');
+      if (!ticketSecret) {
+        throw new DomainError('SERVICE_UNAVAILABLE', 'TICKET_SECRET is not configured on the server');
+      }
 
-async function loadEvents() {
-  try {
-    const { events } = await api.listEvents({ limit: 100, offset: 0 });
-    eventSelect.append(
-      ...events.map((event) => el('option', { value: event.id, text: `${event.title} (${event.city})` })),
-    );
-  } catch {
-    // Optional dropdown; staff can still check in without picking an event.
-  }
-}
+      const verified = verifyTicketToken(token, ticketSecret);
+      if (!verified) {
+        throw new DomainError('INVALID_TICKET', 'Ticket QR code is invalid or has been tampered with');
+      }
 
-form.addEventListener('submit', async (event) => {
-  event.preventDefault();
-  clear(resultBox);
-  resultBox.className = 'checkin-result';
+      const booking = await repository.findBookingByReference(verified.ref);
+      if (!booking) {
+        throw new DomainError('INVALID_TICKET', 'Ticket booking was not found');
+      }
 
-  const button = form.querySelector('button[type="submit"]');
-  button.disabled = true;
-  try {
-    const admitted = await api.checkinTicket({
-      token: tokenInput.value.trim(),
-      eventId: eventSelect.value || undefined,
-    });
-    resultBox.classList.add('checkin-ok');
-    resultBox.append(
-      el('h2', { text: 'Admitted' }),
-      el('p', { text: `${admitted.eventTitle ?? 'Event'} — ${admitted.quantity} × ${admitted.tierName ?? 'Ticket'}` }),
-      el('p', { class: 'meta', text: `Reference: ${admitted.reference} · Checked in at ${formatDate(admitted.checkedInAt)}` }),
-    );
-    tokenInput.value = '';
-    tokenInput.focus();
-  } catch (error) {
-    resultBox.classList.add('checkin-bad');
-    resultBox.append(
-      el('h2', { text: `Rejected (${error.code ?? 'ERROR'})` }),
-      el('p', { text: error.message }),
-    );
-  } finally {
-    button.disabled = false;
-  }
-});
+      if (expectedEventId && booking.eventId !== expectedEventId) {
+        throw new DomainError('WRONG_EVENT', 'This ticket is for a different event');
+      }
 
-if (session && session.user.role !== 'staff') {
-  resultBox.className = 'checkin-result checkin-bad';
-  resultBox.append(el('p', { text: 'Only staff accounts can check in tickets.' }));
-} else if (session) {
-  loadEvents();
+      if (booking.status === 'cancelled' || booking.status === 'refunded') {
+        throw new DomainError('INVALID_TRANSITION', `This ticket has been ${booking.status} and cannot be used`);
+      }
+
+      if (booking.status === 'pending') {
+        throw new DomainError('INVALID_TRANSITION', 'This booking has not been paid yet');
+      }
+
+      const checkedInAt = now().toISOString();
+      // Single atomic UPDATE: if two staff scan at the exact same moment, only one succeeds.
+      const updated = await repository.checkInBooking(booking.reference, checkedInAt);
+      if (!updated) {
+        const latest = await repository.findBookingByReference(booking.reference);
+        if (latest?.status === 'checked_in') {
+          throw new DomainError(
+            'DUPLICATE_SCAN',
+            `Ticket already checked in at ${latest.checkedInAt}`,
+            { checkedInAt: latest.checkedInAt, reference: latest.reference },
+          );
+        }
+        throw new DomainError(
+          'INVALID_TRANSITION',
+          `This ticket is ${latest?.status ?? 'unavailable'} and cannot be checked in`,
+        );
+      }
+
+      const [event, tier] = await Promise.all([
+        repository.findEvent(updated.eventId),
+        repository.findTier(updated.tierId),
+      ]);
+
+      return {
+        status: 'admitted',
+        reference: updated.reference,
+        eventId: updated.eventId,
+        eventTitle: event?.title,
+        tierName: tier?.name,
+        quantity: updated.quantity,
+        checkedInAt: updated.checkedInAt,
+      };
+    },
+  };
 }
