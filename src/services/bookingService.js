@@ -23,7 +23,10 @@ export function createBookingService({
   signTicket,
   now = () => new Date(),
   holdMs = DEFAULT_HOLD_MS,
+  beforeReserve = null,
 }) {
+  let onBeforeReserve = beforeReserve;
+
   function toPublicBooking(booking) {
     const { id, userId, chargeId, refundId, ...visible } = booking;
     if (visible.status === 'paid' && signTicket) {
@@ -72,7 +75,22 @@ export function createBookingService({
     return toPublicBooking(await repository.insertBooking(booking));
   }
 
+  async function rollbackRefund(reference) {
+    return repository.transitionBookingStatus(reference, ['refunded'], {
+      status: 'paid',
+      refundCents: null,
+      refundedAt: null,
+    });
+  }
+
   return {
+    // Lets the server run a lazy sweep (for example, expire overdue waitlist
+    // offers) before seats are reserved, without bookingService knowing about
+    // the waitlist service.
+    setOnBeforeReserve(fn) {
+      onBeforeReserve = fn;
+    },
+
     async book(actorId, input) {
       const userId = requireActor(actorId);
       if (input === null || typeof input !== 'object' || Array.isArray(input)) {
@@ -81,6 +99,9 @@ export function createBookingService({
       const { tierId, quantity } = input;
       requireText(tierId, 'tierId');
       requireQuantity(quantity);
+
+      // Expired waitlist offers are released before new seats are sold.
+      if (onBeforeReserve) await onBeforeReserve();
 
       const tier = await repository.findTier(tierId);
       if (!tier) throw new DomainError('NOT_FOUND', 'Ticket tier not found');
@@ -245,12 +266,26 @@ export function createBookingService({
 
       let finalBooking = refunded;
       if (quote.refundCents > 0 && paymentGateway.refund) {
-        const refundResult = await paymentGateway.refund({
-          chargeId: booking.chargeId,
-          amountCents: quote.refundCents,
-          idempotencyKey: `refund:${booking.reference}`,
-        });
-        if (refundResult?.refundId) {
+        let refundResult;
+        try {
+          refundResult = await paymentGateway.refund({
+            chargeId: booking.chargeId,
+            amountCents: quote.refundCents,
+            idempotencyKey: `refund:${booking.reference}`,
+          });
+        } catch {
+          refundResult = null;
+        }
+        if (!refundResult || (refundResult.status && refundResult.status !== 'succeeded')) {
+          // The refund did not go through: put the booking back to paid so the
+          // attendee can retry. Seats are only released after a successful refund.
+          const rolledBack = await rollbackRefund(booking.reference);
+          if (!rolledBack) {
+            throw new DomainError('REFUND_FAILED', 'The refund failed and the booking could not be restored. Please contact support.');
+          }
+          throw new DomainError('REFUND_FAILED', 'The refund could not be processed. Please try again.');
+        }
+        if (refundResult.refundId) {
           finalBooking = await repository.updateBooking({ ...refunded, refundId: refundResult.refundId });
         }
       }

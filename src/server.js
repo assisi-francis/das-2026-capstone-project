@@ -60,6 +60,8 @@ export function createTicketingServer({
     now: clock.now,
     offerMs,
   });
+  // Expire overdue waitlist offers lazily before a new booking takes seats.
+  bookingService.setOnBeforeReserve(() => waitlistService.expireOffers());
   const checkinService = createCheckinService({
     repository,
     ticketSecret,
